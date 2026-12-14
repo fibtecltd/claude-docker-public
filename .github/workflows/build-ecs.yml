@@ -7,6 +7,14 @@ name: build-ecs
 # ecs-deploy is built second, on the same builder, so it reuses the ecs-base
 # layers it is derived from.
 #
+# The images run on Fargate as arm64 in the reference deployment, and the
+# deployment tooling is built on arm64 Macs, so a second job builds both targets
+# for linux/arm64 under QEMU emulation and runs the same smoke test. It is slower
+# than the native amd64 job (emulated builds), runs in parallel with it, and is
+# the only place an arm64-only break (a package or a release asset with no arm64
+# build) can show up before a deploy. A native arm64 runner would be faster where
+# the organisation can use one.
+#
 # Optional secret PLUGIN_GITHUB_TOKEN: only needed if a repo listed in
 # plugins.lock is private (the build has succeeded without it so far). It reaches the
 # build as a BuildKit secret mount (never an ARG), so it does not end up in
@@ -92,5 +100,82 @@ jobs:
             echo
             for img in claude-ecs-base:ci claude-ecs-deploy:ci; do
               docker image ls "$img" --format '- `{{.Repository}}`: **{{.Size}}**' || true
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  images-arm64:
+    name: Build and smoke-test ecs-base and ecs-deploy (arm64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up QEMU (arm64 only)
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          platforms: arm64
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build ecs-base (arm64)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          target: ecs-base
+          platforms: linux/arm64
+          load: true
+          push: false
+          tags: claude-ecs-base:ci-arm64
+          cache-from: type=gha,scope=ecs-base-arm64
+          cache-to: type=gha,mode=max,scope=ecs-base-arm64
+          secrets: ${{ secrets.PLUGIN_GITHUB_TOKEN && format('github_token={0}', secrets.PLUGIN_GITHUB_TOKEN) || '' }}
+
+      - name: The ecs-base image is arm64
+        run: |
+          arch=$(docker image inspect claude-ecs-base:ci-arm64 --format '{{.Architecture}}')
+          test "$arch" = arm64 || { echo "expected arm64, got $arch"; exit 1; }
+
+      - name: Smoke test ecs-base (arm64, emulated)
+        env:
+          DOCKER_DEFAULT_PLATFORM: linux/arm64
+        run: bash scripts/ci/smoke-ecs.sh claude-ecs-base:ci-arm64 base
+
+      - name: Build ecs-deploy (arm64)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          target: ecs-deploy
+          platforms: linux/arm64
+          load: true
+          push: false
+          tags: claude-ecs-deploy:ci-arm64
+          cache-from: |
+            type=gha,scope=ecs-base-arm64
+            type=gha,scope=ecs-deploy-arm64
+          cache-to: type=gha,mode=max,scope=ecs-deploy-arm64
+          secrets: ${{ secrets.PLUGIN_GITHUB_TOKEN && format('github_token={0}', secrets.PLUGIN_GITHUB_TOKEN) || '' }}
+
+      - name: The ecs-deploy image is arm64
+        run: |
+          arch=$(docker image inspect claude-ecs-deploy:ci-arm64 --format '{{.Architecture}}')
+          test "$arch" = arm64 || { echo "expected arm64, got $arch"; exit 1; }
+
+      - name: Smoke test ecs-deploy (arm64, emulated)
+        env:
+          DOCKER_DEFAULT_PLATFORM: linux/arm64
+        run: bash scripts/ci/smoke-ecs.sh claude-ecs-deploy:ci-arm64 deploy
+
+      - name: Image sizes
+        if: always()
+        run: |
+          {
+            echo "### Image sizes (arm64)"
+            echo
+            for img in claude-ecs-base:ci-arm64 claude-ecs-deploy:ci-arm64; do
+              docker image ls "$img" --format '- `{{.Repository}}:{{.Tag}}`: **{{.Size}}**' || true
             done
           } >> "$GITHUB_STEP_SUMMARY"
